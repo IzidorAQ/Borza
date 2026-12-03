@@ -1159,25 +1159,27 @@ const PROXIES = [
 let proxyIdx = 0, netOk = 0, netFail = 0;
 const cache = new Map(), histCache = new Map();
 let fxEurUsd = null;
-/* Kapitalizacije se spreminjajo počasi, zato jih shranimo za sedem dni.
-   Če shramba ni na voljo, vse teče iz pomnilnika kot doslej. */
+/* Kapitalizacije shranimo za en dan. Seznama podjetij brez podatka ne
+   shranjujemo več: en sam prazen odgovor posrednika je prej podjetje
+   izločil za cel teden. Ključ v2 zavrže stare, tako zataknjene zapise. */
 const LS = (() => {
   try{ localStorage.setItem('_t','1'); localStorage.removeItem('_t'); return localStorage; }
   catch(e){ return null; }
 })();
 function capsSave(){
   if(!LS) return;
-  try{ LS.setItem('bt_caps_v1', JSON.stringify(
-    {t:Date.now(), fx:FX, d:[...capEur], n:[...capNoData]})); }catch(e){}
+  try{ LS.setItem('bt_caps_v2', JSON.stringify(
+    {t:Date.now(), fx:FX, d:[...capEur]})); }catch(e){}
 }
 function capsLoad(){
   if(!LS) return 0;
   try{
-    const o = JSON.parse(LS.getItem('bt_caps_v1') || 'null');
-    if(!o || Date.now() - o.t > 7*864e5) return 0;
+    LS.removeItem('bt_caps_v1');
+    const o = JSON.parse(LS.getItem('bt_caps_v2') || 'null');
+    if(!o || Date.now() - o.t > 864e5) return 0;
     Object.assign(FX, o.fx || {});
     (o.d || []).forEach(([k,v]) => capEur.set(k,v));
-    (o.n || []).forEach(k => capNoData.add(k));
+    if(capEur.size >= 0.9 * COMPANIES.length) capBulkDone = true;
     if(FX.USD) fxEurUsd = FX.USD;
     return capEur.size;
   }catch(e){ return 0; }
@@ -1289,6 +1291,78 @@ const CAP_SOURCES = [
   }
 ];
 let capSource = null;
+let capBulkDone = false;            // CSV s companiesmarketcap.com je že prebran
+const capVia = new Set();           // kateri viri so dejansko prispevali številke
+
+/* --------------------------------------------------------------------
+   Glavni vir: companiesmarketcap.com ponuja ~11 000 podjetij v enem
+   samem CSV, s simboli v Yahoojevi obliki (NESN.SW, 7203.T, TM ...) in
+   kapitalizacijo v USD. En zahtevek pokrije skoraj vso bazo, tudi tuje
+   borze, ki jih Yahoojev fundamentals ne pokriva. Yahoo v7 in v10 brez
+   prijave vračata 401, zato ostaneta le še kot zadnja možnost.
+   -------------------------------------------------------------------- */
+const CMC_URL = 'https://companiesmarketcap.com/?download=csv';
+function parseCSV(t){
+  const rows = []; let row = [], f = '', q = false;
+  for(let i = 0; i < t.length; i++){
+    const ch = t[i];
+    if(q){
+      if(ch === '"'){ if(t[i+1] === '"'){ f += '"'; i++; } else q = false; }
+      else f += ch;
+    }else if(ch === '"') q = true;
+    else if(ch === ','){ row.push(f); f = ''; }
+    else if(ch === '\n'){ row.push(f); rows.push(row); row = []; f = ''; }
+    else if(ch !== '\r') f += ch;
+  }
+  if(f || row.length){ row.push(f); rows.push(row); }
+  return rows;
+}
+function normName(s){
+  return (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/\(.*?\)/g, '')
+    .replace(/\b(inc|corp|corporation|co|ltd|plc|sa|ag|se|nv|group|holdings?|the|company|limited|asa|ab|spa)\b/g, '')
+    .replace(/[^a-z0-9]/g, '');
+}
+/* Moj Worker prepušča samo Yahoo, zato tu poskusimo vse posrednike po
+   vrsti, začenši z izbranim, in sprejmemo prvi odgovor, ki je res CSV. */
+async function fetchTextAnyProxy(url, looksOk){
+  const order = [proxyIdx].concat(PROXIES.map((_, i) => i).filter(i => i !== proxyIdx));
+  for(const i of order){
+    try{
+      const r = await fetch(PROXIES[i](url), {cache:'no-store'});
+      if(!r.ok) continue;
+      const t = await r.text();
+      if(looksOk(t)) return t;
+    }catch(e){ /* naslednji posrednik */ }
+  }
+  return null;
+}
+async function loadCapsBulk(){
+  const t = await fetchTextAnyProxy(CMC_URL, t => /^\uFEFF?"?Rank"?,/i.test(t) && t.length > 10000);
+  if(!t) return 0;
+  const rows = parseCSV(t);
+  const head = (rows.shift() || []).map(h => h.replace(/^\uFEFF/, '').toLowerCase());
+  const iN = head.indexOf('name'), iS = head.indexOf('symbol'), iC = head.indexOf('marketcap');
+  if(iN < 0 || iS < 0 || iC < 0) return 0;
+  const bySym = new Map(), byName = new Map();
+  rows.forEach(r => {
+    const cap = +r[iC];
+    if(!(cap > 0)) return;
+    if(r[iS] && !bySym.has(r[iS])) bySym.set(r[iS], cap);
+    const k = normName(r[iN]);
+    if(k && !byName.has(k)) byName.set(k, cap);
+  });
+  let n = 0;
+  COMPANIES.forEach(c => {
+    /* najprej po simbolu katerekoli kotacije, šele nato po imenu */
+    let cap = null;
+    for(const l of c.listings) if(bySym.has(l.sym)){ cap = bySym.get(l.sym); break; }
+    if(cap == null) cap = byName.get(normName(c.name)) ?? null;
+    const eur = cap != null ? toEur(cap, 'USD') : null;
+    if(eur){ capEur.set(c.name, eur); capNoData.delete(c.name); n++; }
+  });
+  return n;
+}
 
 /* Preverjanje vira uporablja fiksne, zanesljivo obstoječe ameriške simbole,
    ne prve manjkajoče, ker so manjkajoči proti koncu pregleda pogosto tuje
@@ -1312,9 +1386,19 @@ function capHealthy(){
 async function pickCapSource(){
   for(const src of CAP_SOURCES){
     try{
-      const probe = src.batch > 1 ? PROBE_SYMS.concat(PROBE_SYMS).slice(0, Math.max(src.batch,3)) : ['AAPL'];
-      const res = await src.run(probe);
-      if(res.size){ capSource = src; return src; }
+      if(src.batch > 1){
+        const res = await src.run(PROBE_SYMS);
+        if(res.size){ capSource = src; return src; }
+        continue;
+      }
+      /* Yahoo občasno vrne prazen, a veljaven odgovor. En prazen odgovor
+         zato ne pomeni, da vir ne deluje: poskusimo več simbolov. */
+      for(const sym of PROBE_SYMS){
+        try{
+          const res = await src.run([sym]);
+          if(res.size){ capSource = src; return src; }
+        }catch(e){}
+      }
     }catch(e){ /* naslednji vir */ }
   }
   return null;
@@ -1324,6 +1408,13 @@ let capScanRunning = false;
 async function loadCaps(){
   if(capScanRunning) return;
   capScanRunning = true;
+  if(!capBulkDone){
+    capState = 'pending';
+    setStatus('kapitalizacije prek companiesmarketcap.com');
+    if(!FX.USD) await loadFx();
+    const n = await loadCapsBulk();
+    if(n){ capBulkDone = true; capVia.add('companiesmarketcap'); capState = 'ok'; capsSave(); render(); }
+  }
   const bySym = new Map();
   COMPANIES.forEach(c => {
     if(c.rankListing && !capEur.has(c.name) && !capNoData.has(c.name)) bySym.set(c.rankListing.sym, c);
@@ -1336,12 +1427,12 @@ async function loadCaps(){
   const sample = ['AAPL','MSFT','NESN.SW','7203.T'].filter(x => bySym.has(x)).concat(syms.slice(0,4));
 
   capState = 'pending';
-  setStatus('iščem vir za kapitalizacije');
+  setStatus(capEur.size ? 'iščem vir za preostale kapitalizacije' : 'iščem vir za kapitalizacije');
   const src = capSource || await pickCapSource();
   if(!src){
     /* noben vir sploh ne odgovarja: le tedaj gre za pravo napako */
     if(!capEur.size) capFailed();
-    else { capState = 'ok'; render(); }
+    else { capState = 'ok'; capStatusDone(); render(); }
     capScanRunning = false;
     return;
   }
@@ -1361,7 +1452,7 @@ async function loadCaps(){
           if(!c) return;
           const val = res.get(sym);
           const eur = val ? toEur(val.cap, val.cur) : null;
-          if(eur){ capEur.set(c.name, eur); hits++; }
+          if(eur){ capEur.set(c.name, eur); hits++; capVia.add('Yahoo ' + src.id); }
           else capNoData.add(c.name);   // vir nima podatka za to kotacijo, ne poskušamo znova ta teden
         });
       }catch(e){}
@@ -1393,9 +1484,14 @@ async function loadCaps(){
     }else{
       n.className = 'notice';
     }
-    setStatus(`kapitalizacije: ${capEur.size} od ${COMPANIES.length} prek ${capSource.id}`);
+    capStatusDone();
     render();
   }
+}
+
+function capViaText(){ return capVia.size ? [...capVia].join(' + ') : 'iz shrambe'; }
+function capStatusDone(){
+  setStatus(`kapitalizacije: ${capEur.size} od ${COMPANIES.length} prek ${capViaText()}`);
 }
 
 function capFailed(){
@@ -1403,7 +1499,8 @@ function capFailed(){
   if(sortEl.value === 'cap') sortEl.value = 'az';
   const n = document.getElementById('notice');
   n.className = 'notice show';
-  n.innerHTML = 'Tržnih kapitalizacij ni bilo mogoče prebrati z nobenega od treh Yahoo vmesnikov, '
+  n.innerHTML = 'Tržnih kapitalizacij ni bilo mogoče prebrati: companiesmarketcap.com ni dosegljiv prek nobenega posrednika, '
+    + 'Yahoo pa brez prijave ne vrača številk. '
     + 'zato je razvrstitev abecedna in zavihek Največjih 500 prikazuje celotno bazo. '
     + 'Tečaji delujejo prek drugega vmesnika in so še vedno pravi. '
     + 'Poskusi drug posrednik v spustnem meniju, nato pritisni Osveži. '
@@ -1418,6 +1515,7 @@ async function runDiag(){
   const out = document.getElementById('diagOut');
   const tests = [
     ['tečaji  v8/chart', 'https://query1.finance.yahoo.com/v8/finance/chart/AAPL?range=1d&interval=5m'],
+    ['kapit.  companiesmarketcap CSV', CMC_URL],
     ['kapit.  v7/quote', 'https://query1.finance.yahoo.com/v7/finance/quote?symbols=AAPL'],
     ['kapit.  fundamentals', 'https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/AAPL?symbol=AAPL&type=trailingMarketCap&period1=' + (Math.floor(Date.now()/1000)-400*86400) + '&period2=' + Math.floor(Date.now()/1000)],
     ['kapit.  v10/quoteSummary', 'https://query1.finance.yahoo.com/v10/finance/quoteSummary/AAPL?modules=price']
@@ -1432,7 +1530,8 @@ async function runDiag(){
       out.textContent += `${label}: napaka · ${e.message}\n`;
     }
   }
-  out.textContent += 'Če vsi vrnejo 401 ali Invalid Crumb, vir zahteva prijavo in kapitalizacij od tam ni mogoče dobiti.';
+  out.textContent += 'Yahoo v7 in v10 brez prijave vedno vrneta 401. Če CSV vrne "nope" ali napako, '
+    + 'izberi drug posrednik ali dodaj companiesmarketcap.com na seznam dovoljenih v svojem Workerju.';
 }
 
 /* =====================================================================
@@ -2085,7 +2184,7 @@ function render(){
     `${arr.length} podjetij v izboru · ${GROUPS.vse.length} v bazi · `
     + `${GROUPS.dvojne.length} z več kotacijami · kapitalizacija: `
     + (capState === 'ok' || capState === 'partial'
-        ? `${capEur.size}/${COMPANIES.length} ${capSource ? 'prek ' + capSource.id : 'iz shrambe'}`
+        ? `${capEur.size}/${COMPANIES.length} ${capVia.size ? 'prek ' + capViaText() : 'iz shrambe'}`
           + (capNoData.size ? ` (${capNoData.size} ni na voljo)` : '')
      : capState === 'fail' ? 'ni na voljo' : 'berem ...');
   document.getElementById('pageInfo').textContent =
@@ -2197,13 +2296,13 @@ document.getElementById('proxy').onchange = e => {
   NET.max = own ? 6 : 3;
   if(ownEl) ownEl.value = '';
   if(LS){ try{ LS.removeItem('bt_proxy'); }catch(err){} }
-  cache.clear(); histCache.clear(); capState = 'pending'; capNoData.clear(); capSource = null;
+  cache.clear(); histCache.clear(); capState = 'pending'; capNoData.clear(); capSource = null; capBulkDone = false; capVia.clear();
   render(); buildTape();
   loadFx().then(loadCaps);
 };
 document.getElementById('refresh').onclick = async () => {
   cache.clear(); histCache.clear(); netOk = 0; netFail = 0;
-  capEur.clear(); capNoData.clear(); capSource = null; capState = 'pending';
+  capEur.clear(); capNoData.clear(); capSource = null; capBulkDone = false; capVia.clear(); capState = 'pending';
   render(); buildTape();
   if(!FX.USD) await loadFx();
   loadCaps();
@@ -2238,7 +2337,7 @@ function useOwnProxy(){
   /* lasten proxy nima urne kvote, zato smemo hitreje in z več nitmi */
   NET.rate429 = 0; NET.backoff = 0; NET.gap = 110; NET.max = 6;
   document.getElementById('slow').classList.remove('on');
-  cache.clear(); histCache.clear(); capSource = null;
+  cache.clear(); histCache.clear(); capSource = null; capBulkDone = false; capVia.clear();
   setStatus('uporabljam lasten proxy');
   render(); buildTape();
   loadFx().then(loadCaps);
